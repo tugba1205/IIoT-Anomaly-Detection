@@ -1,1 +1,5 @@
 pymodbus==3.16.2
+scikit-learn==1.9.1
+pandas==3.0.5
+streamlit==1.68.0
+altair==6.3.0

@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Veri dosyalari (buyuk; herkes kendi indirir)
+veri/
