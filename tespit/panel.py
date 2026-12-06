@@ -5,7 +5,9 @@ calismaya devam eder; kural, model ve risk puanlamasi her adimda uygulanir.
 Yuksek riskte saldirganin baglantisi aldatma ortamina (sahte PLC) yonlendirilir.
 Calistirma (proje klasorunden): streamlit run tespit/panel.py
 """
+import json
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +28,9 @@ from kural_tespit import supheli_mi  # noqa: E402
 from ml_tespit import ozellik_vektoru  # noqa: E402
 from risk import SIRA, etki_puani, olasilik_puani, risk_seviyesi  # noqa: E402
 from ton_ag_siniflandirma import VERI as TON_VERI, analiz_et  # noqa: E402
+from ag_gecidi import (  # noqa: E402
+    ALDATMA_DOSYASI, OLAY_DOSYASI, TRAFIK_DOSYASI, YETKILI_YAZICILAR,
+)
 
 # ============================================================================
 # Ayarlar
@@ -48,7 +53,10 @@ DURUM_ADI = {"yok": "GÜVENLİ", "dusuk": "İZLENİYOR", "orta": "UYARI",
 TUR_ADI = {"pompa_sinir_ustunde_acik": "Sınır üstünde açık pompa",
            "tasma_alarmi": "Taşma alarmı",
            "bilinmeyen_anomali": "Bilinmeyen anomali",
-           "yonlendirme": "Aldatma ortamına yönlendirildi"}
+           "yonlendirme": "Aldatma ortamına yönlendirildi",
+           "yetkisiz_yazma": "Yetkisiz yazma", "dos": "DoS", "tarama": "Tarama"}
+GERCEK = "Gerçek ortam"
+AKTIF_SURE = 30  # gercek ortamda son kac saniyedeki kayitlar "aktif" sayilir
 # ToN_IoT siniflarinin Turkce adlari (grafiklerde kullanilir)
 AG_TUR_ADI = {"normal": "Normal", "backdoor": "Arka kapı", "ddos": "DDoS", "dos": "DoS",
               "injection": "Enjeksiyon", "mitm": "MITM (araya girme)",
@@ -76,6 +84,7 @@ h1 {font-weight: 800 !important; letter-spacing: -0.02em;}
 [data-testid="stSidebar"] p, [data-testid="stSidebar"] label,
 [data-testid="stSidebar"] span, [data-testid="stSidebar"] small {color: #cbd5e1;}
 [data-testid="stSidebar"] hr {border-color: rgba(148, 163, 184, 0.18);}
+[data-testid="stSidebarContent"] {overflow-x: hidden;}
 
 /* Menu baglantilari */
 [data-testid="stSidebar"] a[data-testid^="stPageLink"] {
@@ -372,7 +381,7 @@ def olay_tablosu(olaylar):
     veri = pd.DataFrame(olaylar[::-1])
     return pd.DataFrame({
         "Zaman": veri["zaman"],
-        "Adım": veri["adim"],
+        "Adım": veri["adim"] if "adim" in veri else "–",
         "Kaynak": veri["kaynak"],
         "Hedef": veri["hedef"],
         "Tür": veri["saldiri_turu"].map(TUR_ADI),
@@ -380,6 +389,59 @@ def olay_tablosu(olaylar):
         "Risk": veri["risk_seviyesi"].map(RISK_ETIKET),
         "Açıklama": veri["aciklama"],
     })
+
+
+# ============================================================================
+# Gercek ortam: ag gecidinin kayit dosyalarini okuma
+# ============================================================================
+def gercek_mod():
+    return st.session_state.get("veri_kaynagi") == GERCEK
+
+
+def jsonl_oku(dosya):
+    """Ag gecidinin yazdigi dosyayi okur; dosya yoksa bos liste dondurur."""
+    if not Path(dosya).exists():
+        return []
+    kayitlar = []
+    with open(dosya, encoding="utf-8") as f:
+        for satir in f:
+            try:
+                kayitlar.append(json.loads(satir))
+            except json.JSONDecodeError:
+                pass  # gecit o anda satiri yaziyorsa yarim kalmis olabilir
+    return kayitlar
+
+
+def gercek_durum():
+    """Gercek ortamin anlik durumunu kayitlardan hesaplar."""
+    simdi = time.time()
+    trafik = jsonl_oku(TRAFIK_DOSYASI)
+    olaylar = jsonl_oku(OLAY_DOSYASI)
+    yakin_trafik = [t for t in trafik if simdi - t.get("ts", 0) < AKTIF_SURE]
+    yakin_olay = [o for o in olaylar if simdi - o.get("ts", 0) < AKTIF_SURE]
+    yonlendirilen = {o["kaynak"] for o in olaylar if o["saldiri_turu"] == "yonlendirme"}
+    sahte_aktif = any(t["hedef"] == "SAHTE PLC" for t in yakin_trafik)
+    risk = max((o["risk_seviyesi"] for o in yakin_olay), key=lambda r: SIRA[r], default="yok")
+    if sahte_aktif:
+        ad, renk = "SALDIRGAN ALDATMA ORTAMINDA", ALDATMA_RENK
+    else:
+        ad, renk = DURUM_ADI[risk], RENK[risk]
+    return {"trafik": trafik, "olaylar": olaylar, "yakin_trafik": yakin_trafik,
+            "yonlendirilen": yonlendirilen, "sahte_aktif": sahte_aktif,
+            "risk": risk, "ad": ad, "renk": renk}
+
+
+def kayitlari_temizle():
+    for dosya in (TRAFIK_DOSYASI, OLAY_DOSYASI, ALDATMA_DOSYASI):
+        Path(dosya).unlink(missing_ok=True)
+
+
+def istek_ayrintisi(t):
+    if t.get("adres") is None:
+        return ""
+    if str(t.get("fonksiyon", "")).startswith("Write"):
+        return f"kayıt {t['adres']} = {t['deger']}"
+    return f"kayıt {t['adres']}, {t['deger']} adet"
 
 
 # ============================================================================
@@ -399,9 +461,31 @@ def marka():
         unsafe_allow_html=True)
 
 
+def durum_karti(ad, renk, hucreler):
+    icerik = "".join(f'<div class="hucre"><div class="k">{k}</div><div class="d">{d}</div></div>'
+                     for k, d in hucreler)
+    st.markdown(
+        f'<div class="durum-kart"><div class="ust" style="color:{renk}">'
+        f'<div class="isik" style="background:{renk}"></div>{ad}</div>'
+        f'<div class="izgara">{icerik}</div></div>', unsafe_allow_html=True)
+
+
 @st.fragment(run_every=GUNCELLEME_SURESI)
 def kontrol_paneli():
     durum = st.session_state
+    if gercek_mod():
+        st.markdown('<div class="bolum">GERÇEK ORTAM</div>', unsafe_allow_html=True)
+        g = gercek_durum()
+        durum_karti(g["ad"], g["renk"], [
+            ("İSTEK", len(g["trafik"])), ("OLAY", len(g["olaylar"])),
+            ("İZOLE", len(g["yonlendirilen"]))])
+        if st.button("Kayıtları temizle", icon=":material/delete_sweep:",
+                     use_container_width=True):
+            kayitlari_temizle()
+        st.caption("Kayıtlar ağ geçidinden canlı okunuyor. Demo öncesi kayıtları "
+                   "temizleyip ağ geçidini yeniden başlatın.")
+        return
+
     st.markdown('<div class="bolum">SİMÜLASYON</div>', unsafe_allow_html=True)
     calisiyor = st.toggle("Simülasyonu çalıştır", key="calisiyor")
     if durum.saldiri:
@@ -474,8 +558,83 @@ def seviye_grafigi(gecmis):
     return katmanlar.properties(height=340)
 
 
+def trafik_grafigi(trafik):
+    """Son kayittan geriye 2 dakika: saniye basina istek sayisi; gercek ve sahte PLC
+    ayri renkte. Boylece demo bittikten sonra da son saldiri incelenebilir."""
+    veri = pd.DataFrame(trafik)
+    veri = veri[veri["ts"] > veri["ts"].max() - 120]
+    veri["saniye"] = pd.to_datetime(veri["ts"].astype(int), unit="s", utc=True).dt.tz_convert("Europe/Istanbul").dt.tz_localize(None)
+    sayim = veri.groupby(["saniye", "hedef"]).size().reset_index(name="istek")
+    sayim["hedef"] = sayim["hedef"].map({"PLC": "Gerçek PLC", "SAHTE PLC": "Sahte PLC"})
+    return alt.Chart(sayim).mark_bar().encode(
+        x=alt.X("saniye:T", title="Zaman", axis=alt.Axis(format="%H:%M:%S")),
+        y=alt.Y("istek:Q", title="İstek / saniye", stack=True),
+        color=alt.Color("hedef:N", title="Hedef",
+                        scale=alt.Scale(domain=["Gerçek PLC", "Sahte PLC"],
+                                        range=["#2563eb", ALDATMA_RENK])),
+        tooltip=[alt.Tooltip("saniye:T", title="Zaman", format="%H:%M:%S"),
+                 alt.Tooltip("hedef:N", title="Hedef"), alt.Tooltip("istek:Q", title="İstek")],
+    ).properties(height=300)
+
+
+def canli_gercek():
+    g = gercek_durum()
+    ek = ""
+    if g["sahte_aktif"]:
+        ek = (f'<div class="ek">Gerçek sistem korunuyor · '
+              f'{", ".join(sorted(g["yonlendirilen"]))} → sahte PLC</div>')
+    st.markdown(
+        f'<div class="bant" style="background:{g["renk"]}"><div class="nokta"></div>'
+        f'Sistem durumu: {g["ad"]}{ek}</div>', unsafe_allow_html=True)
+    st.write("")
+    kaynaklar = {t["kaynak"] for t in g["yakin_trafik"]}
+    kart_satiri([
+        kart(f"İstek (son {AKTIF_SURE} sn)", len(g["yakin_trafik"]),
+             f"Toplam {len(g['trafik'])} istek", "#2563eb"),
+        kart("Aktif kaynak", len(kaynaklar), ", ".join(sorted(kaynaklar)) or "–", "#0ea5e9"),
+        kart("İzole edilen kaynak", len(g["yonlendirilen"]),
+             ", ".join(sorted(g["yonlendirilen"])) or "Yönlendirme yok", ALDATMA_RENK),
+        kart("Risk seviyesi", RISK_ADI[g["risk"]], f"Son {AKTIF_SURE} sn", RENK[g["risk"]]),
+    ])
+    st.write("")
+
+    if not g["trafik"]:
+        st.info("Ağ geçidinden henüz kayıt gelmedi. Terminallerde gerçek PLC'yi, sahte PLC'yi, "
+                "ağ geçidini ve test senaryosunu çalıştırın.", icon=":material/lan:")
+        return
+
+    with st.container(border=True):
+        st.markdown("**Ağ trafiği (son kayıttan geriye 2 dakika)**")
+        if any("ts" in t for t in g["trafik"]):
+            st.altair_chart(trafik_grafigi([t for t in g["trafik"] if "ts" in t]),
+                            use_container_width=True)
+        else:
+            st.caption("Kayıtlarda zaman bilgisi yok. Kayıtları temizleyip ağ geçidini "
+                       "yeniden başlatın.")
+
+    sol, sag = st.columns(2)
+    with sol, st.container(border=True):
+        st.markdown("**Son ağ istekleri**")
+        son = pd.DataFrame(g["trafik"][-12:][::-1])
+        st.dataframe(pd.DataFrame({
+            "Zaman": son["zaman"], "Kaynak": son["kaynak"], "Hedef": son["hedef"],
+            "Komut": son["fonksiyon"], "Ayrıntı": son.apply(istek_ayrintisi, axis=1),
+        }), hide_index=True, use_container_width=True, height=360)
+    with sag, st.container(border=True):
+        st.markdown("**Son olaylar**")
+        if g["olaylar"]:
+            tablo = olay_tablosu(g["olaylar"][-8:])
+            st.dataframe(tablo[["Zaman", "Kaynak", "Tür", "Risk", "Açıklama"]],
+                         hide_index=True, use_container_width=True, height=360)
+        else:
+            st.caption("Henüz olay yok.")
+
+
 @st.fragment(run_every=GUNCELLEME_SURESI)
 def canli_icerik():
+    if gercek_mod():
+        canli_gercek()
+        return
     durum = st.session_state
     risk = durum.son_risk
     depo = durum.depo
@@ -527,8 +686,11 @@ def canli_icerik():
 
 
 def canli_sayfa():
-    sayfa_basligi("Canlı İzleme",
-                  "Su deposu kontrol sistemi · Modbus TCP · Anomali tespiti ve risk puanlama")
+    if gercek_mod():
+        sayfa_basligi("Canlı İzleme", "Gerçek ortam · Modbus TCP ağ geçidi kayıtları")
+    else:
+        sayfa_basligi("Canlı İzleme",
+                      "Su deposu kontrol sistemi · Modbus TCP · Anomali tespiti ve risk puanlama")
     canli_icerik()
 
 
@@ -537,7 +699,7 @@ def canli_sayfa():
 # ============================================================================
 @st.fragment(run_every=1)
 def olaylar_icerik():
-    olaylar = st.session_state.olaylar
+    olaylar = jsonl_oku(OLAY_DOSYASI) if gercek_mod() else st.session_state.olaylar
     sayilar = pd.Series([o["risk_seviyesi"] for o in olaylar], dtype=object).value_counts()
     kart_satiri([
         kart("Toplam olay", len(olaylar), renk="#2563eb"),
@@ -548,8 +710,8 @@ def olaylar_icerik():
     st.write("")
 
     if not olaylar:
-        st.info("Henüz olay yok. Soldan simülasyonu çalıştırıp bir saldırı başlatın.",
-                icon=":material/info:")
+        st.info("Henüz olay yok. Simülasyonda bir saldırı başlatın ya da gerçek ortamda "
+                "test senaryosunu çalıştırın.", icon=":material/info:")
         return
 
     tablo = olay_tablosu(olaylar)
@@ -691,8 +853,74 @@ def aldatma_grafigi(gecmis):
     ).properties(height=300)
 
 
+def aldatma_gercek():
+    g = gercek_durum()
+    kayitlar = jsonl_oku(ALDATMA_DOSYASI)
+    yonlendirme = [k for k in kayitlar if k["komut"] == "Bağlantı yönlendirildi"]
+    komutlar = [k for k in kayitlar if k["komut"] not in ("Bağlantı yönlendirildi", "Bağlantı kapandı")]
+    yazma = sum(1 for k in komutlar if k["komut"].startswith("Write"))
+    # Yalitim: yetkisiz bir kaynagin yazma istegi gercek PLC'ye ulasti mi?
+    ihlal = [t for t in g["trafik"] if str(t["fonksiyon"]).startswith("Write")
+             and t["kaynak"] not in YETKILI_YAZICILAR and t["hedef"] == "PLC"]
+
+    if g["sahte_aktif"]:
+        st.markdown(
+            f'<div class="bant" style="background:{ALDATMA_RENK}"><div class="nokta"></div>'
+            f'Saldırgan sahte PLC ile konuşuyor<div class="ek">'
+            f'{", ".join(sorted(g["yonlendirilen"]))}</div></div>', unsafe_allow_html=True)
+    else:
+        st.markdown(
+            '<div class="bant" style="background:#334155"><div class="nokta"></div>'
+            'Aldatma ortamı hazır · yönlendirme bekleniyor</div>', unsafe_allow_html=True)
+    st.write("")
+
+    if not yonlendirme:
+        yalitim = ("–", "Yönlendirme olunca test edilir", None)
+    elif ihlal:
+        yalitim = ("İHLAL", f"{len(ihlal)} yetkisiz yazma gerçek PLC'ye ulaştı", RENK["yuksek"])
+    else:
+        yalitim = ("SAĞLAM", "Yetkisiz yazmaların hiçbiri gerçek PLC'ye ulaşmadı", "#16a34a")
+    saldirganlar = sorted({k["kaynak"] for k in kayitlar})
+    kart_satiri([
+        kart("Yönlendirilen bağlantı", len(yonlendirme), "Yüksek riskte otomatik", ALDATMA_RENK),
+        kart("Kaydedilen komut", len(komutlar), f"{yazma} yazma girişimi", "#0ea5e9"),
+        kart("Yalıtım", *yalitim),
+        kart("Saldırgan adresi", saldirganlar[0] if len(saldirganlar) == 1
+             else (len(saldirganlar) or "–"), "Ağ geçidi kaydı", "#64748b"),
+    ])
+    st.write("")
+
+    if not kayitlar:
+        st.info("Henüz yönlendirme yok. Ağ geçidi yüksek riskli bir kaynak tespit ettiğinde "
+                "kayıtlar burada görünecek.", icon=":material/info:")
+        return
+    sol, sag = st.columns([1, 1.3])
+    with sol, st.container(border=True):
+        st.markdown("**Saldırganın komutları**")
+        sayim = pd.Series([k["komut"] for k in komutlar], dtype=object).value_counts()
+        if not sayim.empty:
+            veri = sayim.rename_axis("komut").reset_index(name="sayi")
+            st.altair_chart(
+                alt.Chart(veri).mark_bar(cornerRadiusEnd=4, color=ALDATMA_RENK).encode(
+                    x=alt.X("sayi:Q", title="Sayı"), y=alt.Y("komut:N", title=None, sort="-x"),
+                    tooltip=[alt.Tooltip("komut:N", title="Komut"),
+                             alt.Tooltip("sayi:Q", title="Sayı")],
+                ).properties(height=240), use_container_width=True)
+        st.caption("Saldırgan komutlarının gerçek PLC'ye ulaştığını sanıyor; "
+                   "cevaplar sahte PLC'den geliyor.")
+    with sag, st.container(border=True):
+        st.markdown("**Sahte PLC'ye gönderilenler**")
+        tablo = pd.DataFrame(kayitlar[::-1][:100])
+        st.dataframe(tablo[["zaman", "kaynak", "hedef", "komut", "ayrinti"]].rename(columns={
+            "zaman": "Zaman", "kaynak": "Kaynak", "hedef": "Hedef", "komut": "Komut",
+            "ayrinti": "Ayrıntı"}), hide_index=True, use_container_width=True, height=300)
+
+
 @st.fragment(run_every=GUNCELLEME_SURESI)
 def aldatma_icerik():
+    if gercek_mod():
+        aldatma_gercek()
+        return
     durum = st.session_state
     kayitlar = durum.aldatma_kayitlari
     komutlar = [k for k in kayitlar if k["komut"] in
@@ -749,8 +977,8 @@ def aldatma_icerik():
         else:
             st.caption("Henüz kayıt yok.")
 
-    st.caption("Bu sayfa şimdilik simülasyon üzerinde çalışır. Gerçek aldatma ortamı "
-               "(Docker'da çalışan sahte PLC) hazır olduğunda kayıtlar oradan gelecek.")
+    st.caption("Simülasyon modu. Ağ geçidinin gerçek kayıtlarını görmek için soldan "
+               "'Gerçek ortam' seçin.")
 
 
 def aldatma_sayfa():
@@ -775,6 +1003,9 @@ with st.sidebar:
     st.markdown('<div class="bolum">MENÜ</div>', unsafe_allow_html=True)
     for s in SAYFALAR:
         st.page_link(s)
+    st.markdown('<div class="bolum">VERİ KAYNAĞI</div>', unsafe_allow_html=True)
+    st.radio("Veri kaynağı", ["Simülasyon", GERCEK], key="veri_kaynagi",
+             label_visibility="collapsed")
     kontrol_paneli()
     st.markdown('<div class="alt-bilgi">Tasarım Projesi · 2026–2027</div>',
                 unsafe_allow_html=True)
